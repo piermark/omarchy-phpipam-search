@@ -33,5 +33,6 @@
   "field.port": "Port",
   "field.tag": "Status",
   "field.lastSeen": "Last seen",
-  "field.note": "Notes"
+  "field.note": "Notes",
+  "error.stopped": "The search was stopped because it took too long. Try again."
 }

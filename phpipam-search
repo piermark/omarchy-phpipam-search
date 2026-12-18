@@ -44,8 +44,10 @@ def load_config():
     url = values.get("PHPIPAM_URL", "").rstrip("/")
     app, code = values.get("PHPIPAM_APP_ID", ""), values.get("PHPIPAM_APP_CODE", "")
     shown = path.replace(os.path.expanduser("~"), "~", 1)
-    if not (re.match(r"https?://", url) and app and code):
+    m = re.match(r"(https?)://", url, re.I)
+    if not (m and app and code):
         raise Failure("config", shown)
+    url = m[1].lower() + url[len(m[1]):]  # HTTPS:// and HTTP:// are read like https:// and http://
     parts = urllib.parse.urlsplit(url)
     http_ok = values.get("PHPIPAM_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
     if parts.scheme == "http" and parts.hostname not in LOCAL and not http_ok:

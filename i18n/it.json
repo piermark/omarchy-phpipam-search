@@ -33,5 +33,6 @@
   "field.port": "Porta",
   "field.tag": "Stato",
   "field.lastSeen": "Visto l'ultima volta",
-  "field.note": "Note"
+  "field.note": "Note",
+  "error.stopped": "Ricerca interrotta perché impiegava troppo tempo. Riprova."
 }

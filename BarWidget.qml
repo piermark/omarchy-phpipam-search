@@ -19,6 +19,7 @@ BarWidget {
   property var results: []
   property int total: 0
   property bool unregistered: false
+  property bool stopped: false
   property string errorKind: ""
   property string errorDetail: ""
   property bool loaded: false
@@ -45,6 +46,8 @@ BarWidget {
     if (searchProc.running) { rerun = true; return }
     searchProc.command = ["/usr/bin/python3", "-I", scriptPath].concat(forceReload ? ["--refresh"] : [], ["--", query])
     forceReload = false
+    root.stopped = false
+    searchWatchdog.restart()
     searchProc.running = true
   }
 
@@ -67,7 +70,7 @@ BarWidget {
   }
 
   function errorText() {
-    var known = ["config", "appid", "code", "network"].indexOf(errorKind) >= 0 ? errorKind : "api"
+    var known = ["config", "appid", "code", "network", "stopped"].indexOf(errorKind) >= 0 ? errorKind : "api"
     var message = strings.t("error." + known)
     return message.indexOf("%1") >= 0 ? message.arg(errorDetail) : message
   }
@@ -116,12 +119,23 @@ BarWidget {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
+  // Watchdog: a helper that never exits is stopped, so later searches are not stuck behind it.
+  Timer {
+    id: searchWatchdog
+    interval: 300000
+    onTriggered: if (searchProc.running) { root.stopped = true; searchProc.running = false }
+  }
+
   Process {
     id: searchProc
     stdout: StdioCollector {
       waitForEnd: true
       // A reply to an older query is dropped: the newer search follows it.
-      onStreamFinished: if (!root.rerun) root.show(text)
+      onStreamFinished: {
+        searchWatchdog.stop()
+        if (root.stopped) { root.stopped = false; if (!root.rerun) root.show('{"ok": false, "error": "stopped"}'); return }
+        if (!root.rerun) root.show(text)
+      }
     }
     onRunningChanged: if (!running && root.rerun) { root.rerun = false; root.search() }
   }
