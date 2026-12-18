@@ -93,6 +93,9 @@ o.bind("SUPER + ALT + I", "Cerca in phpIPAM", { panel = "community.phpipam-searc
   stesso file. **Attenzione:** chiunque si trovi sul percorso di rete può allora
   leggere o modificare gli indirizzi restituiti da phpIPAM. Usalo solo su una
   rete di cui ti fidi.
+- Un reindirizzamento da `https` a `http` in chiaro non viene seguito.
+- Una risposta che impiega più di 60 secondi in tutto viene interrotta, anche se
+  il server continua a mandare dati molto lentamente.
 - I dati si caricano quando usi il pannello, mai in background, e restano per 5
   minuti nella cartella temporanea della sessione, leggibili solo da te. Il
   pulsante accanto al campo li ricarica.

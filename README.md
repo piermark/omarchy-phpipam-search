@@ -92,6 +92,9 @@ o.bind("SUPER + ALT + I", "phpIPAM search", { panel = "community.phpipam-search"
   server that only offers plain http, set `PHPIPAM_ALLOW_HTTP=1` in the same
   file. **Warning:** anyone on the network path can then read or change the
   addresses phpIPAM returns. Use it only on a network you trust.
+- A redirect from `https` to plain `http` is not followed.
+- A reply that takes longer than 60 seconds in total is stopped, even if the
+  server keeps sending data very slowly.
 - Data is loaded when you use the panel, never in the background, and kept for 5
   minutes in the session's runtime directory, readable only by you. The button
   next to the field reloads it.
