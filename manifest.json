@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "community.phpipam-search",
   "name": "phpIPAM Search",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Marco Porro",
   "description": "Search phpIPAM from the bar by IP, name, description or MAC address.",
   "kinds": [
