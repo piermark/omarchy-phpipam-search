@@ -6,7 +6,8 @@ Usage: phpipam-search [--refresh] [--] QUERY
 Reads PHPIPAM_URL, PHPIPAM_APP_ID and PHPIPAM_APP_CODE from
 ~/.config/omarchy/phpipam-bar.env (or the file in PHPIPAM_BAR_CONFIG). The API
 app must use "Crypt" security: requests are encrypted with the app code, so the
-code never crosses the network, even over plain http. Only reads are made.
+code never crosses the network. Replies are only protected by https, so plain
+http is refused unless PHPIPAM_ALLOW_HTTP=1 is set. Only reads are made.
 """
 import base64, collections, ctypes, ctypes.util, hashlib, hmac, ipaddress, json, os, re
 import sys, tempfile, time, urllib.error, urllib.parse, urllib.request
@@ -16,6 +17,8 @@ CACHE_SECONDS = 300
 TIMEOUT = 20
 MAX_BYTES = 64 * 1024 * 1024
 MAX_RESULTS = 40
+DEADLINE = 60  # seconds for a whole reply, however slowly the server sends it
+LOCAL = ("localhost", "127.0.0.1", "::1")
 
 
 class Failure(Exception):
@@ -40,8 +43,13 @@ def load_config():
         pass
     url = values.get("PHPIPAM_URL", "").rstrip("/")
     app, code = values.get("PHPIPAM_APP_ID", ""), values.get("PHPIPAM_APP_CODE", "")
+    shown = path.replace(os.path.expanduser("~"), "~", 1)
     if not (re.match(r"https?://", url) and app and code):
-        raise Failure("config", path.replace(os.path.expanduser("~"), "~", 1))
+        raise Failure("config", shown)
+    parts = urllib.parse.urlsplit(url)
+    http_ok = values.get("PHPIPAM_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
+    if parts.scheme == "http" and parts.hostname not in LOCAL and not http_ok:
+        raise Failure("config", f"{shown}: PHPIPAM_URL must use https (or set PHPIPAM_ALLOW_HTTP=1 to allow plain http)")
     return url, app, code
 
 
@@ -72,14 +80,46 @@ def encrypt(text, code, key_bytes):
     return base64.b64encode(hmac.new(key, body, "sha256").digest() + body).decode()
 
 
+class Redirects(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect from https to plain http, which would drop TLS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.type == "https" and urllib.parse.urlsplit(newurl).scheme != "https":
+            raise Failure("network", "redirected from https to plain http")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_deadline(r, limit, deadline):
+    """Up to limit bytes of the reply, giving up once the monotonic deadline has passed."""
+    chunks, size = [], 0
+    while size < limit:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("phpIPAM took too long to answer")
+        try:
+            fp = r.fp
+            getattr(fp, "raw", getattr(getattr(fp, "fp", None), "raw", None))._sock.settimeout(left)
+        except AttributeError:
+            pass
+        chunk = getattr(r, "read1", r.read)(min(65536, limit - size))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    if time.monotonic() > deadline:
+        raise TimeoutError("phpIPAM took too long to answer")
+    return b"".join(chunks)
+
+
 def call(config, key_bytes, **params):
     url, app, code = config
     query = urllib.parse.urlencode({"app_id": app, "enc_request": encrypt(json.dumps(params), code, key_bytes)})
+    deadline = time.monotonic() + DEADLINE
     try:
-        with urllib.request.urlopen(f"{url}/api/?{query}", timeout=TIMEOUT) as r:
-            raw = r.read(MAX_BYTES + 1)
+        with urllib.request.build_opener(Redirects()).open(f"{url}/api/?{query}", timeout=TIMEOUT) as r:
+            raw = read_deadline(r, MAX_BYTES + 1, deadline)
     except urllib.error.HTTPError as e:
-        raw = e.read(1 << 20)
+        raw = read_deadline(e, 1 << 20, deadline)
         if not raw.lstrip().startswith(b"{"):
             raise Failure("network", f"HTTP {e.code}")
     except (OSError, ValueError) as e:

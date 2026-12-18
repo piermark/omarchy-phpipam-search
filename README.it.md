@@ -60,6 +60,8 @@ Poi crea `~/.config/omarchy/phpipam-bar.env`:
 PHPIPAM_URL="https://phpipam.example.com"
 PHPIPAM_APP_ID="omarchy"
 PHPIPAM_APP_CODE="incolla-qui-il-codice"
+# Facoltativo: consenti http in chiaro verso un server senza https (vedi Sicurezza)
+# PHPIPAM_ALLOW_HTTP=1
 # Facoltativo: usa sempre questo utente SSH invece di chiederlo
 # PHPIPAM_SSH_USER="admin"
 ```
@@ -85,6 +87,12 @@ o.bind("SUPER + ALT + I", "Cerca in phpIPAM", { panel = "community.phpipam-searc
 - Legge soltanto: in phpIPAM non cambia mai nulla.
 - Con Crypt le richieste sono cifrate con il codice dell'app, che non viaggia mai
   sulla rete. Le risposte non sono cifrate, a meno che il sito usi `https`.
+- Per questo `PHPIPAM_URL` deve usare `https`, e il certificato viene verificato.
+  Sono accettati `http://localhost`, `http://127.0.0.1` e `http://[::1]`. Per un
+  server che offre solo http in chiaro, imposta `PHPIPAM_ALLOW_HTTP=1` nello
+  stesso file. **Attenzione:** chiunque si trovi sul percorso di rete può allora
+  leggere o modificare gli indirizzi restituiti da phpIPAM. Usalo solo su una
+  rete di cui ti fidi.
 - I dati si caricano quando usi il pannello, mai in background, e restano per 5
   minuti nella cartella temporanea della sessione, leggibili solo da te. Il
   pulsante accanto al campo li ricarica.

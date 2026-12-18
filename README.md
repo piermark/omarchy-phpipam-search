@@ -60,6 +60,8 @@ Then create `~/.config/omarchy/phpipam-bar.env`:
 PHPIPAM_URL="https://phpipam.example.com"
 PHPIPAM_APP_ID="omarchy"
 PHPIPAM_APP_CODE="paste-app-code-here"
+# Optional: allow plain http to a server that has no https (see Security)
+# PHPIPAM_ALLOW_HTTP=1
 # Optional: always use this SSH user instead of asking
 # PHPIPAM_SSH_USER="admin"
 ```
@@ -85,6 +87,11 @@ o.bind("SUPER + ALT + I", "phpIPAM search", { panel = "community.phpipam-search"
 - It only reads: nothing is ever changed in phpIPAM.
 - With Crypt, requests are encrypted with the app code, which never crosses the
   network. Replies are not encrypted unless the site uses `https`.
+- `PHPIPAM_URL` must therefore use `https`, and the certificate is checked.
+  `http://localhost`, `http://127.0.0.1` and `http://[::1]` are accepted. For a
+  server that only offers plain http, set `PHPIPAM_ALLOW_HTTP=1` in the same
+  file. **Warning:** anyone on the network path can then read or change the
+  addresses phpIPAM returns. Use it only on a network you trust.
 - Data is loaded when you use the panel, never in the background, and kept for 5
   minutes in the session's runtime directory, readable only by you. The button
   next to the field reloads it.
