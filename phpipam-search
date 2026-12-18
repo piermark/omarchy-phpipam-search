@@ -1,0 +1,390 @@
+#!/usr/bin/python3 -I
+"""Search phpIPAM and print the matches as JSON.
+
+Usage: phpipam-search [--refresh] [--] QUERY
+
+Reads PHPIPAM_URL, PHPIPAM_APP_ID and PHPIPAM_APP_CODE from
+~/.config/omarchy/phpipam-bar.env (or the file in PHPIPAM_BAR_CONFIG). The API
+app must use "Crypt" security: requests are encrypted with the app code, so the
+code never crosses the network, even over plain http. Only reads are made.
+"""
+import base64, collections, ctypes, ctypes.util, hashlib, hmac, ipaddress, json, os, re
+import sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+CACHE_SECONDS = 300
+TIMEOUT = 20
+MAX_BYTES = 64 * 1024 * 1024
+MAX_RESULTS = 40
+
+
+class Failure(Exception):
+    def __init__(self, kind, detail=""):
+        super().__init__(detail)
+        self.kind, self.detail = kind, str(detail)[:300]
+
+
+def load_config():
+    path = os.environ.get("PHPIPAM_BAR_CONFIG") or os.path.expanduser("~/.config/omarchy/phpipam-bar.env")
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(PHPIPAM_\w+)\s*=\s*(.*?)\s*$", line)
+                if m:
+                    v = m[2]
+                    if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    values[m[1]] = v
+    except OSError:
+        pass
+    url = values.get("PHPIPAM_URL", "").rstrip("/")
+    app, code = values.get("PHPIPAM_APP_ID", ""), values.get("PHPIPAM_APP_CODE", "")
+    if not (re.match(r"https?://", url) and app and code):
+        raise Failure("config", path.replace(os.path.expanduser("~"), "~", 1))
+    return url, app, code
+
+
+# --- the API's "Crypt" scheme: base64(HMAC-SHA256 + IV + AES-CBC) -----------
+
+def aes_cbc(data, key, iv):
+    """OpenSSL's library, not its command, which would show the key in ps."""
+    lib = ctypes.CDLL(ctypes.util.find_library("crypto") or "libcrypto.so.3")
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    cipher = getattr(lib, "EVP_aes_%d_cbc" % (len(key) * 8))
+    cipher.restype = ctypes.c_void_p
+    ctx = ctypes.c_void_p(lib.EVP_CIPHER_CTX_new())
+    out, n, tail = ctypes.create_string_buffer(len(data) + 16), ctypes.c_int(), ctypes.c_int()
+    try:
+        ok = (lib.EVP_EncryptInit_ex(ctx, ctypes.c_void_p(cipher()), None, key, iv) == 1
+              and lib.EVP_EncryptUpdate(ctx, out, ctypes.byref(n), data, len(data)) == 1
+              and lib.EVP_EncryptFinal_ex(ctx, ctypes.byref(out, n.value), ctypes.byref(tail)) == 1)
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+    if not ok:
+        raise Failure("api", "encryption failed")
+    return out.raw[:n.value + tail.value]
+
+
+def encrypt(text, code, key_bytes):
+    key, iv = hashlib.sha256(code.encode()).digest(), os.urandom(16)
+    body = iv + aes_cbc(text.encode(), key[:key_bytes], iv)
+    return base64.b64encode(hmac.new(key, body, "sha256").digest() + body).decode()
+
+
+def call(config, key_bytes, **params):
+    url, app, code = config
+    query = urllib.parse.urlencode({"app_id": app, "enc_request": encrypt(json.dumps(params), code, key_bytes)})
+    try:
+        with urllib.request.urlopen(f"{url}/api/?{query}", timeout=TIMEOUT) as r:
+            raw = r.read(MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raw = e.read(1 << 20)
+        if not raw.lstrip().startswith(b"{"):
+            raise Failure("network", f"HTTP {e.code}")
+    except (OSError, ValueError) as e:
+        raise Failure("network", getattr(e, "reason", e))
+    if len(raw) > MAX_BYTES:
+        raise Failure("api", "response too large")
+    try:
+        reply = json.loads(raw)
+    except ValueError:
+        raise Failure("api", "the reply is not JSON")
+    if reply.get("success") in (True, 1) or reply.get("code") == 200:
+        return reply.get("data") or []
+    if reply.get("code") == 404:
+        return []
+    message = str(reply.get("message", ""))
+    if "application id" in message.lower():
+        raise Failure("appid", message)
+    # "Unauthorized" and "SSL connection" come from the modes other than Crypt.
+    if re.search("enc_request|unauthorized|ssl connection", message.lower()):
+        raise Failure("code", message)
+    raise Failure("api", message)
+
+
+def rows(data):
+    if isinstance(data, dict):
+        data = list(data.values())
+    return [r for r in data if isinstance(r, dict)]
+
+
+def fetch(config):
+    get = lambda bits, **p: call(config, bits, links="false", **p)
+    key_bytes = 16
+    try:
+        subnets = get(16, controller="subnets", id="all")
+    except Failure as e:
+        if e.kind != "code":
+            raise
+        # config.php may ask for AES-256; a wrong code fails here as well.
+        key_bytes = 32
+        subnets = get(32, controller="subnets", id="all")
+
+    def optional(**p):
+        try:
+            return get(key_bytes, **p)
+        except Failure:
+            return []
+
+    with ThreadPoolExecutor(6) as pool:
+        addresses = pool.submit(get, key_bytes, controller="addresses", id="all")
+        extra = {name: pool.submit(optional, **p) for name, p in {
+            "sections": dict(controller="sections"), "vlans": dict(controller="vlans"),
+            "devices": dict(controller="devices"), "tags": dict(controller="addresses", id="tags"),
+            "custom": dict(controller="addresses", id="custom_fields")}.items()}
+        custom = extra.pop("custom").result()
+        data = {name: rows(f.result()) for name, f in extra.items()}
+        data["addresses"] = rows(addresses.result())
+    data["subnets"] = rows(subnets)
+    data["custom"] = [str(k) for k in custom] if isinstance(custom, dict) else [
+        str(c.get("name")) for c in custom if isinstance(c, dict)]
+    data["time"] = time.time()
+    return data
+
+
+def load(config, refresh):
+    # Kept in the session's runtime directory: memory only, gone at logout.
+    folder = os.environ.get("XDG_RUNTIME_DIR")
+    ident = hashlib.sha256("\0".join(config).encode()).hexdigest()[:16]
+    path = os.path.join(folder, f"phpipam-search-{ident}.json") if folder else None
+    if path and not refresh:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if 0 <= time.time() - data["time"] < CACHE_SECONDS:
+                return data
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    data = fetch(config)
+    if path:
+        try:
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix="phpipam-search-")  # mode 600
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return data
+
+
+# --- searching ---------------------------------------------------------------
+
+def text(value, limit=300):
+    return "" if value is None else " ".join(str(value).split())[:limit]
+
+
+def dotted(value):
+    value = text(value, 64)
+    if value.isdigit():
+        try:
+            return str(ipaddress.ip_address(int(value)))
+        except ValueError:
+            return ""
+    return value
+
+
+def number(value):
+    return int(value) if str(value or "").isdigit() else 0
+
+
+class Ipam:
+    def __init__(self, data, url):
+        self.url, self.data = url, data
+        by = lambda name, *keys: {str(next((r[k] for k in keys if k in r), "")): r for r in data[name]}
+        self.subnets, self.sections = by("subnets", "id"), by("sections", "id")
+        self.vlans, self.devices, self.tags = by("vlans", "id", "vlanId"), by("devices", "id"), by("tags", "id")
+        self.gateways = {str(a.get("subnetId")): dotted(a.get("ip")) for a in data["addresses"]
+                         if str(a.get("is_gateway")) == "1"}
+        self.by_subnet = {}
+        for a in data["addresses"]:
+            self.by_subnet.setdefault(str(a.get("subnetId")), {})[dotted(a.get("ip"))] = a
+        self.used = collections.Counter(str(a.get("subnetId")) for a in data["addresses"])
+
+    def cidr(self, s):
+        return f"{dotted(s.get('subnet'))}/{s.get('mask')}" if s.get("subnet") and s.get("mask") else ""
+
+    def network(self, s):
+        try:
+            return ipaddress.ip_network(self.cidr(s), strict=False)
+        except ValueError:
+            return None
+
+    def gateway(self, s):
+        """(field, address): what phpIPAM states, or else a marked guess."""
+        stated = self.gateways.get(str(s.get("id"))) or text(s.get("custom_dhcp_router"), 64)
+        if stated:
+            return "gateway", stated
+        net = self.network(s)
+        if not net or net.version != 4 or net.prefixlen > 30:
+            return "gateway", ""
+        here = self.by_subnet.get(str(s.get("id")), {})
+        named = [ip for ip, a in here.items() if text(a.get("hostname")).lower() in ("gw", "gateway")]
+        # The first or last address, when it is registered without saying whose
+        # it is. With both like that there is no telling which one.
+        edges = [ip for ip in (str(net[1]), str(net[-2])) if ip in here
+                 and not text(here[ip].get("hostname")) and not text(here[ip].get("mac"))
+                 and text(here[ip].get("description")) in ("", "-- autodiscovered --")]
+        for found in (named, edges):
+            if len(found) == 1:
+                return "gatewayGuess", found[0]
+        return "gateway", ""
+
+    def mask(self, s):
+        net = self.network(s)
+        return f"{net.netmask} (/{net.prefixlen})" if net and net.version == 4 else ""
+
+    def range_fields(self, s):
+        net = self.network(s)
+        if not net or net.version != 4:
+            return []
+        # A /31 or /32 has no network and broadcast address to leave out.
+        plain = net.prefixlen < 31
+        first, last = net[1 if plain else 0], net[-2 if plain else -1]
+        return [("range", f"{first} - {last}" if first != last else str(first)),
+                ("broadcast", str(net.broadcast_address) if plain else ""),
+                ("used", f"{self.used[str(s.get('id'))]} / {int(last) - int(first) + 1}")]
+
+    def subnet_fields(self, s):
+        vlan = self.vlans.get(str(s.get("vlanId")))
+        section = self.sections.get(str(s.get("sectionId")), {})
+        return [
+            ("vlan", " · ".join(filter(None, (text(vlan.get("number")), text(vlan.get("name"))))) if vlan else ""),
+            self.gateway(s),
+            ("section", text(section.get("name"))),
+        ]
+
+    def link(self, s, address=None):
+        q = {"page": "subnets", "section": number(s.get("sectionId")), "subnetId": number(s.get("id"))}
+        if address:
+            q.update(sPage="address-details", ipaddrid=number(address.get("id")))
+        return f"{self.url}/index.php?{urllib.parse.urlencode(q)}"
+
+    def address(self, a):
+        s = self.subnets.get(str(a.get("subnetId")), {})
+        ip, name = dotted(a.get("ip")), text(a.get("hostname"), 200)
+        seen = text(a.get("lastSeen"), 19)
+        fields = [
+            ("description", text(a.get("description"))),
+            ("subnet", " · ".join(filter(None, (self.cidr(s), text(s.get("description"), 120))))),
+            ("mask", self.mask(s)),
+            *self.subnet_fields(s),
+            ("mac", text(a.get("mac"), 40)),
+            ("device", text(self.devices.get(str(a.get("deviceId")), {}).get("hostname"), 120)),
+            ("port", text(a.get("port"), 60)),
+            ("owner", text(a.get("owner"), 120)),
+            ("tag", text(self.tags.get(str(a.get("tag")), {}).get("type"), 60)),
+            ("lastSeen", "" if seen.startswith(("0000", "1970")) else seen),
+            ("note", text(a.get("note"))),
+        ]
+        out = [{"key": k, "value": v} for k, v in fields if v]
+        for name_ in self.data["custom"][:12]:
+            if text(a.get(name_)):
+                out.append({"label": name_.removeprefix("custom_"), "value": text(a.get(name_))})
+        return {"type": "address", "ip": ip, "title": name or text(a.get("description"), 200) or ip,
+                "fields": out, "url": self.link(s, a)}
+
+    def subnet(self, s):
+        fields = [("description", text(s.get("description"))), ("mask", self.mask(s)),
+                  *self.range_fields(s), *self.subnet_fields(s)]
+        return {"type": "subnet", "ip": self.cidr(s), "title": text(s.get("description"), 200) or self.cidr(s),
+                "fields": [{"key": k, "value": v} for k, v in fields if v], "url": self.link(s)}
+
+    def vlan_subnets(self, v):
+        vid = str(v.get("id", v.get("vlanId")))
+        return [s for s in self.data["subnets"] if str(s.get("vlanId")) == vid and self.cidr(s)]
+
+    def vlan(self, v):
+        number_, fields = text(v.get("number"), 10), [("description", text(v.get("description")))]
+        for s in self.vlan_subnets(v)[:20]:
+            fields.append(("subnet", " · ".join(filter(None, (self.cidr(s), text(s.get("description"), 120))))))
+            fields += [("mask", self.mask(s)), self.gateway(s)]
+        q = {"page": "tools", "section": "vlan", "subnetId": number(v.get("domainId")),
+             "sPage": number(v.get("id", v.get("vlanId")))}
+        return {"type": "vlan", "ip": f"VLAN {number_}", "title": text(v.get("name"), 200) or f"VLAN {number_}",
+                "fields": [{"key": k, "value": v_} for k, v_ in fields if v_],
+                "url": f"{self.url}/index.php?{urllib.parse.urlencode(q)}"}
+
+    def search_vlan(self, wanted):
+        """"vlan1" or "vlan 1": that VLAN only, not 10 or 100, then what is in it."""
+        vlans = [v for v in self.data["vlans"] if text(v.get("number")) == wanted]
+        subnets = [s for v in vlans for s in self.vlan_subnets(v)]
+        named = re.compile(rf"\bvlan[\s_-]*0*{wanted}\b", re.I)
+        addresses = [a for a in self.data["addresses"]
+                     if named.search(text(a.get("hostname"))) or named.search(text(a.get("description")))]
+        found = ([(self.vlan, v) for v in vlans] + [(self.subnet, s) for s in subnets]
+                 + [(self.address, a) for a in addresses])
+        return {"results": [build(row) for build, row in found[:MAX_RESULTS]], "total": len(found)}
+
+    def containing(self, ip):
+        best = None
+        for s in self.data["subnets"]:
+            try:
+                net = ipaddress.ip_network(self.cidr(s), strict=False)
+            except ValueError:
+                continue
+            if ip in net and (best is None or net.prefixlen > best[0]):
+                best = (net.prefixlen, s)
+        return best and best[1]
+
+    def search(self, query):
+        query = query.strip().lower()[:200]
+        if len(query) < 2:
+            return {"results": [], "total": 0}
+        try:
+            ip = ipaddress.ip_address(query)
+        except ValueError:
+            ip = None
+        if ip:
+            hits = [a for a in self.data["addresses"] if dotted(a.get("ip")) == str(ip)]
+            if not hits:
+                s = self.containing(ip)
+                return {"results": [self.subnet(s)] if s else [], "total": 1 if s else 0, "unregistered": bool(s)}
+            return {"results": [self.address(a) for a in hits[:MAX_RESULTS]], "total": len(hits)}
+
+        by_number = re.fullmatch(r"vlan[\s_-]*0*(\d{1,4})", query)
+        if by_number:
+            return self.search_vlan(by_number[1])
+
+        words, mac = query.split(), re.sub(r"[^0-9a-f]", "", query)
+        is_mac = len(mac) >= 4 and re.fullmatch(r"[0-9a-f]+([:.-][0-9a-f]+)+|[0-9a-f]{12}", query)
+        found = []
+        for a in self.data["addresses"]:
+            ip_, name = dotted(a.get("ip")), text(a.get("hostname")).lower()
+            hay = [ip_, name] + [text(a.get(k)).lower() for k in
+                                 ("description", "owner", "note", "mac", *self.data["custom"])]
+            macs = is_mac and mac in re.sub(r"[^0-9a-f]", "", text(a.get("mac")).lower())
+            if macs or all(any(w in h for h in hay) for w in words):
+                rank = (0 if name == query or name.split(".")[0] == query else 1 if ip_.startswith(query)
+                        else 2 if name.startswith(query) else 3 if query in name else 4)
+                found.append(((rank, 1, name, ip_), "address", a))
+        for s in self.data["subnets"]:
+            cidr, desc = self.cidr(s), text(s.get("description")).lower()
+            if cidr and (cidr.startswith(query) or all(w in desc for w in words)):
+                rank = 0 if cidr == query or desc == query else 1 if cidr.startswith(query) else 3
+                found.append(((rank, 0, desc, cidr), "subnet", s))
+        vlan_words = [w for w in words if w != "vlan"]
+        for v in self.data["vlans"]:
+            name, desc = text(v.get("name")).lower(), text(v.get("description")).lower()
+            if vlan_words and all(w in name or w in desc for w in vlan_words):
+                rank = 0 if name in (query, " ".join(vlan_words)) else 3
+                found.append(((rank, -1, name, text(v.get("number"))), "vlan", v))
+        found.sort(key=lambda f: f[0])
+        return {"results": [getattr(self, kind)(row) for _, kind, row in found[:MAX_RESULTS]], "total": len(found)}
+
+
+def main(args):
+    refresh = "--refresh" in args[:1]
+    args = args[refresh:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    try:
+        config = load_config()
+        data = load(config, refresh)
+        result = {"ok": True, **Ipam(data, config[0]).search(" ".join(args))}
+    except Failure as e:
+        result = {"ok": False, "error": e.kind, "detail": e.detail}
+    print(json.dumps(result))
+
+
+main(sys.argv[1:])

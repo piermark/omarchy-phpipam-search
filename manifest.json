@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "community.phpipam-search",
+  "name": "phpIPAM Search",
+  "version": "1.0.0",
+  "author": "Marco Porro",
+  "description": "Search phpIPAM from the bar by IP, name, description or MAC address.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "phpIPAM Search",
+    "description": "Search phpIPAM by IP, name, description or MAC address.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "license": "MIT"
+}

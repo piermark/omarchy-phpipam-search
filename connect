@@ -1,0 +1,73 @@
+#!/bin/bash
+# Runs inside a terminal: connect ssh|telnet IP
+# The SSH user is PHPIPAM_SSH_USER from the plugin's settings. Without it, asks,
+# offering the one used last.
+proto=${1:-} ip=${2:-}
+[[ $proto == ssh || $proto == telnet ]] && [[ $ip =~ ^[0-9a-fA-F][0-9a-fA-F.:]+$ ]] || {
+  echo "usage: connect ssh|telnet IP" >&2
+  exit 2
+}
+
+if [[ ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} == it* ]]; then
+  ask_user="Utente SSH per %s [%s]: "
+  ended="\nCollegamento a %s non riuscito o interrotto (codice %s).\n"
+  retry="[R] riprova  [V] riprova con algoritmi vecchi, per apparati datati  [altro tasto] chiudi "
+  retry_telnet="[R] riprova  [altro tasto] chiudi "
+else
+  ask_user="SSH user for %s [%s]: "
+  ended="\nConnection to %s failed or was interrupted (code %s).\n"
+  retry="[R] retry  [V] retry with old algorithms, for dated devices  [any other key] close "
+  retry_telnet="[R] retry  [any other key] close "
+fi
+
+config="${PHPIPAM_BAR_CONFIG:-$HOME/.config/omarchy/phpipam-bar.env}"
+last_file="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/phpipam-ssh-user"
+legacy=()
+
+if [[ $proto == ssh ]]; then
+  user=$(sed -nE "s/^[[:space:]]*PHPIPAM_SSH_USER[[:space:]]*=[[:space:]]*[\"']?([^\"']*)[\"']?[[:space:]]*$/\1/p" "$config" 2>/dev/null | tail -n 1)
+  if [[ -z $user ]]; then
+    last=$(head -n 1 "$last_file" 2>/dev/null)
+    last=${last:-$(id -un)}
+    # shellcheck disable=SC2059
+    printf "$ask_user" "$ip" "$last"
+    IFS= read -r user || exit 1
+    user=${user:-$last}
+    mkdir -p "${last_file%/*}" && printf '%s\n' "$user" >"$last_file"
+  fi
+fi
+
+while true; do
+  if [[ $proto == ssh ]]; then
+    ssh -o ConnectTimeout=10 "${legacy[@]}" -l "$user" -- "$ip"
+    code=$?
+    # Anything else is the exit code of the remote session: it did connect.
+    (( code == 255 )) || exit 0
+  else
+    # -K: do not offer the local user name to the other end.
+    telnet -K "$ip"
+    code=$?
+    (( code != 0 )) || exit 0
+  fi
+
+  # shellcheck disable=SC2059
+  printf "$ended" "$ip" "$code"
+  if [[ $proto == ssh ]]; then printf '%s' "$retry"; else printf '%s' "$retry_telnet"; fi
+  IFS= read -rsn 1 key || exit 1
+  echo
+  case $key in
+  r | R) ;;
+  v | V)
+    [[ $proto == ssh ]] || exit 0
+    # Only for this connection, and only when asked: these are weak.
+    legacy=(
+      -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group1-sha1
+      -o HostKeyAlgorithms=+ssh-rsa
+      -o PubkeyAcceptedAlgorithms=+ssh-rsa
+      -o Ciphers=+aes128-cbc,aes256-cbc,3des-cbc
+      -o MACs=+hmac-sha1
+    )
+    ;;
+  *) exit 0 ;;
+  esac
+done
